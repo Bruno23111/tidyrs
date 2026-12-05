@@ -14,6 +14,40 @@ use std::os::unix::fs::MetadataExt;
 const PARTIAL_CHUNK: usize = 4096;
 const SKIP_DIRS: &[&str] = &[".git", ".hg", ".svn", "proc", "sys", "dev"];
 
+/// Diretórios que nunca devem ter arquivos removidos isoladamente ao buscar duplicados a partir de `~` ou `/`.
+fn default_protected_dupe_dirs() -> HashSet<PathBuf> {
+    let mut dirs = HashSet::new();
+
+    // Todas as pastas do $PATH (binários instalados como ~/.cargo/bin, ~/.local/bin, /usr/bin, etc.)
+    if let Ok(path_var) = std::env::var("PATH") {
+        for p in std::env::split_paths(&path_var) {
+            dirs.insert(p);
+        }
+    }
+
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            ".cargo/bin",
+            ".local/bin",
+            "bin",
+            ".rustup",
+            ".ssh",
+            ".gnupg",
+            ".config",
+            ".cache",
+            ".var",
+            ".local/share/flatpak",
+            ".local/share/containers",
+            ".local/share/Steam",
+            ".local/share/Trash",
+        ] {
+            dirs.insert(home.join(rel));
+        }
+    }
+
+    dirs
+}
+
 /// Pipeline de 3 estágios para detecção ultrarrápida de arquivos duplicados:
 /// 1) Agrupamento por tamanho exato (`len()`)
 /// 2) Hash parcial (`blake3` dos primeiros 4 KiB + últimos 4 KiB) em paralelo
@@ -26,6 +60,8 @@ pub fn find_duplicates(
     if !root.exists() {
         return Vec::new();
     }
+
+    let protected_dirs = default_protected_dupe_dirs();
 
     #[cfg(unix)]
     let root_dev = fs::symlink_metadata(root).ok().map(|m| m.dev());
@@ -52,6 +88,10 @@ pub fn find_duplicates(
         }
 
         if entry.file_type().is_dir() && entry.depth() > 0 {
+            if protected_dirs.contains(path) {
+                it.skip_current_dir();
+                continue;
+            }
             let name = entry.file_name().to_string_lossy();
             if SKIP_DIRS.contains(&name.as_ref()) {
                 it.skip_current_dir();
@@ -260,5 +300,15 @@ mod tests {
         let cfg = AppConfig::default();
         let groups = find_duplicates(tmp.path(), 1024, &cfg);
         assert!(groups.is_empty(), "hardlinks do mesmo inode não devem ser reportados como duplicados");
+    }
+
+    #[test]
+    fn test_protected_dupe_dirs_includes_cargo_bin() {
+        let protected = default_protected_dupe_dirs();
+        if let Some(home) = dirs::home_dir() {
+            assert!(protected.contains(&home.join(".cargo/bin")));
+            assert!(protected.contains(&home.join(".local/bin")));
+            assert!(protected.contains(&home.join(".rustup")));
+        }
     }
 }
